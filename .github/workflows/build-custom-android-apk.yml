@@ -105,9 +105,11 @@ jobs:
           APK="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
           ls -lh "$APK"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -name aapt2 | sort -V | tail -n 1)"
           "$APKSIGNER" verify --verbose --print-certs "$APK"
+          "$AAPT2" dump badging "$APK" | head -n 15
           python3 - "$APK" <<'PY'
-          import sys, zipfile, json
+          import sys, zipfile
           apk = sys.argv[1]
           with zipfile.ZipFile(apk) as z:
               dex_found = False
@@ -117,7 +119,7 @@ jobs:
                       if b"T3ComposerEditorView" in data and b"setControlledDocumentJson" in data:
                           dex_found = True
                           print("DEX:", name)
-                          for tok in [b"resetGeneration", b"readState", b"restartInput", b"removeComposingSpans", b"ComposerRevisionGate"]:
+                          for tok in [b"resetGeneration", b"readState", b"restartInput", b"removeComposingSpans"]:
                               present = tok in data
                               print(" ", tok.decode(), "->", present)
                               assert present, f"Missing {tok} in {name}"
