@@ -1,0 +1,143 @@
+name: Build Custom Android Preview APK
+
+on:
+  push:
+    branches:
+      - fix/android-composer-voice-clear
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android-apk:
+    name: Test and Build Android Preview APK (arm64-v8a)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      NODE_OPTIONS: --max-old-space-size=6144
+      APP_VARIANT: preview
+      T3CODE_MOBILE_VERSION: 2.6.2
+      T3CODE_MOBILE_UPDATES_ENABLED: "0"
+      T3CODE_RELAY_URL: https://relay.t3.codes
+      EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY: pk_live_Y2xlcmsudDMuY29kZXMk
+      EXPO_PUBLIC_CLERK_JWT_TEMPLATE: t3-relay
+      EXPO_NO_GIT_STATUS: "1"
+      EXPO_NO_TELEMETRY: "1"
+      ORG_GRADLE_PROJECT_reactNativeArchitectures: arm64-v8a
+    steps:
+      - name: Free disk space on runner
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install-args: --filter=@t3tools/mobile... --filter=@t3tools/scripts...
+
+      - name: Run JS/React Android composer tests
+        working-directory: apps/mobile
+        env:
+          T3_MOBILE_TEST_PLATFORM: android
+        run: |
+          vp test run --project unit src/native/composerEditorRevision.test.ts
+          vp test run --project react src/components/ComposerEditor.android.test.tsx src/components/ComposerEditor.ios.test.tsx
+
+      - name: Setup Java 21 (for Robolectric unit tests)
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Record Java 21 path
+        run: echo "JAVA_HOME_21=$JAVA_HOME" >> "$GITHUB_ENV"
+
+      - name: Setup Java 17 (default for Android Gradle build)
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install ccache and ninja-build
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache ninja-build
+          mkdir -p "$HOME/.cache/ccache" "$HOME/.gradle"
+          printf 'org.gradle.caching=true\norg.gradle.daemon=false\n' > "$HOME/.gradle/gradle.properties"
+          {
+            echo "CCACHE_DIR=$HOME/.cache/ccache"
+            echo "CCACHE_MAXSIZE=4G"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+
+      - name: Expo Prebuild (Android preview)
+        working-directory: apps/mobile
+        run: pnpm exec expo prebuild --clean --platform android --no-install
+
+      - name: Run Android Kotlin Robolectric tests
+        working-directory: apps/mobile/android
+        run: |
+          ./gradlew :t3-composer-editor:testDebugUnitTest \
+            --no-daemon \
+            -Porg.gradle.java.installations.paths="$JAVA_HOME_21,$JAVA_HOME"
+
+      - name: Build signed Release APK (arm64-v8a)
+        working-directory: apps/mobile/android
+        run: |
+          ./gradlew :app:assembleRelease \
+            -x lintVitalAnalyzeRelease \
+            -x lintVitalRelease \
+            --no-daemon \
+            -PreactNativeArchitectures=arm64-v8a \
+            -Porg.gradle.java.installations.paths="$JAVA_HOME_21,$JAVA_HOME"
+
+      - name: Verify APK signature and patched symbols
+        run: |
+          APK="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
+          ls -lh "$APK"
+          APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
+          python3 - "$APK" <<'PY'
+          import sys, zipfile, json
+          apk = sys.argv[1]
+          with zipfile.ZipFile(apk) as z:
+              dex_found = False
+              for name in sorted(z.namelist()):
+                  if name.endswith(".dex"):
+                      data = z.read(name)
+                      if b"T3ComposerEditorView" in data and b"setControlledDocumentJson" in data:
+                          dex_found = True
+                          print("DEX:", name)
+                          for tok in [b"resetGeneration", b"readState", b"restartInput", b"removeComposingSpans", b"ComposerRevisionGate"]:
+                              present = tok in data
+                              print(" ", tok.decode(), "->", present)
+                              assert present, f"Missing {tok} in {name}"
+              assert dex_found, "T3ComposerEditorView not found in any DEX"
+              bundle = z.read("assets/index.android.bundle")
+              print("Bundle size:", len(bundle))
+              for tok in [b"resetGeneration", b"readState", b"flushPendingInput"]:
+                  present = tok in bundle
+                  print(" bundle", tok.decode(), "->", present)
+                  assert present, f"Missing {tok} in index.android.bundle"
+              cfg_name = next((n for n in z.namelist() if n.endswith("app.config")), None)
+              if cfg_name:
+                  print("app.config:", cfg_name)
+          PY
+          mkdir -p "$RUNNER_TEMP/out"
+          cp "$APK" "$RUNNER_TEMP/out/t3code-android-preview-2.6.2-voice-fix.apk"
+
+      - name: Upload Release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: t3code-android-preview-2.6.2-voice-fix
+          path: ${{ runner.temp }}/out/t3code-android-preview-2.6.2-voice-fix.apk
+          retention-days: 14
